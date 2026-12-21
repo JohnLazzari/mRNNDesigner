@@ -1,0 +1,11 @@
+# agents
+AGENTS.md
+
+# vscode
+.vscode/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+
