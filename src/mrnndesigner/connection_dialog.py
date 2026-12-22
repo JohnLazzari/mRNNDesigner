@@ -16,13 +16,15 @@ else:
 
 
 class ConnectionDialog(QDialog):
-    def __init__(self, source_name, regions, parent=None):
+    def __init__(self, source_name, regions, parent=None, configuration=None, on_save=None):
         super().__init__(parent)
         self.setWindowTitle(f"Add connection from {source_name}")
         self.setMinimumWidth(440)
         self.source_name = source_name
         self.regions = regions
         self.configuration = None
+        self.original_configuration = configuration
+        self.on_save = on_save
         layout = QVBoxLayout(self)
         form = QFormLayout()
         layout.addLayout(form)
@@ -56,6 +58,13 @@ class ConnectionDialog(QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+        if configuration is not None:
+            self.setWindowTitle(f"Edit connection from {source_name}")
+            self.destination.setCurrentText(configuration['dst_region_name'])
+            sparsity = configuration['sparsity']
+            self.sparsity.setText('' if sparsity is None else str(sparsity))
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Save')
+            note.setText(note.text() + ' Changing settings reinitializes this connection’s weights.')
         if not self.destination.count():
             self.error_label.setText("Add a recurrent region first to use as a destination.")
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
@@ -67,7 +76,9 @@ class ConnectionDialog(QDialog):
             if not isinstance(destination, RecurrentRegion):
                 raise ValueError("Select a recurrent destination region.")
             source = self.regions[self.source_name]
-            if source.has_connection_to(destination_name):
+            original_destination = (self.original_configuration['dst_region_name']
+                                    if self.original_configuration is not None else None)
+            if source.has_connection_to(destination_name) and destination_name != original_destination:
                 raise ValueError("This connection already exists.")
             text = self.sparsity.text().strip()
             sparsity = None
@@ -83,9 +94,13 @@ class ConnectionDialog(QDialog):
                 dst_region_units=destination.num_units,
                 sparsity=sparsity,
             )
-            add_connection(self.regions, self.source_name, **kwargs)
+            configuration = {"src_region_name": self.source_name, **kwargs}
+            if self.on_save is not None:
+                self.on_save(configuration)
+            else:
+                add_connection(self.regions, self.source_name, **kwargs)
         except Exception as error:
-            self.error_label.setText(f"Could not add connection: {error}")
+            self.error_label.setText(f"Could not save connection: {error}")
             return
-        self.configuration = {"src_region_name": self.source_name, **kwargs}
+        self.configuration = configuration
         super().accept()

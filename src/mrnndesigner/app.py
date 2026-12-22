@@ -1,16 +1,20 @@
 import sys
+from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
+    QSplitter,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -19,13 +23,27 @@ from PySide6.QtWidgets import (
 if __package__:
     from .backend import NetworkBackend
     from .weight_matrix import WeightMatrixView
+    from .eigenvalues import EigenvalueView
     from .connection_dialog import ConnectionDialog
     from .region_dialog import RegionDialog
 else:
     from backend import NetworkBackend
     from weight_matrix import WeightMatrixView
+    from eigenvalues import EigenvalueView
     from connection_dialog import ConnectionDialog
     from region_dialog import RegionDialog
+
+
+class RegionButton(QPushButton):
+    doubleClicked = Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setDown(False)
+            event.accept()
+            self.doubleClicked.emit()
+        else:
+            super().mouseDoubleClickEvent(event)
 
 
 # Subclass QMainWindow to customize your application's main window
@@ -34,7 +52,7 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("mRNNDesigner")
-        self.resize(1000, 650)
+        self.resize(1300, 700)
         self.backend = NetworkBackend()
         self.regions = self.backend.regions
         self.region_configurations = self.backend.region_configurations
@@ -51,7 +69,6 @@ class MainWindow(QMainWindow):
         self.menu_toggle.setAccessibleName("Collapse side menu")
         self.menu_toggle.setCheckable(True)
         self.menu_toggle.setChecked(True)
-        self.menu_toggle.setShortcut("Ctrl+M")
         self.menu_toggle.setToolTip("Collapse side menu (Ctrl+M)")
         self.menu_toggle.toggled.connect(self.toggle_menu)
         layout.addWidget(self.menu_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -95,6 +112,7 @@ class MainWindow(QMainWindow):
         connection_layout.addLayout(connection_header)
         self.connection_list = QListWidget()
         self.connection_list.setAccessibleName('Outgoing connections')
+        self.connection_list.itemClicked.connect(self.edit_connection)
         connection_layout.addWidget(self.connection_list)
         self.connection_empty = QLabel('No outgoing connections. Click + to add one.')
         self.connection_empty.setWordWrap(True)
@@ -103,11 +121,104 @@ class MainWindow(QMainWindow):
         self.connection_sidebar.hide()
 
         self.weight_matrix = WeightMatrixView()
-        content_layout.addWidget(self.weight_matrix, stretch=1)
+        self.eigenvalue_view = EigenvalueView()
+        self.plot_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.plot_splitter.setChildrenCollapsible(False)
+        self.plot_splitter.setHandleWidth(8)
+        self.plot_splitter.setStyleSheet(
+            'QSplitter::handle:horizontal { background: palette(mid); }')
+        self.plot_splitter.addWidget(self.weight_matrix)
+        self.plot_splitter.addWidget(self.eigenvalue_view)
+        self.plot_splitter.setSizes([500, 500])
+        content_layout.addWidget(self.plot_splitter, stretch=1)
+        self.create_menu_bar()
         self.refresh_weights()
 
+    def create_menu_bar(self):
+        menu_bar = self.menuBar()
+        menu_bar.setNativeMenuBar(False)
+
+        file_menu = menu_bar.addMenu("&File")
+        load_action = file_menu.addAction("&Load…", self.load_configuration)
+        load_action.setShortcut("Ctrl+O")
+        save_action = file_menu.addAction("&Save…", self.save_configuration)
+        save_action.setShortcut("Ctrl+S")
+        file_menu.addSeparator()
+        quit_action = file_menu.addAction("&Quit")
+        quit_action.setShortcut("Ctrl+Q")
+        quit_action.triggered.connect(self.close)
+
+        edit_menu = menu_bar.addMenu("&Edit")
+        edit_menu.addAction("Add &region…", self.add_region)
+
+        preferences_menu = menu_bar.addMenu("&Preferences")
+        sidebar_action = preferences_menu.addAction("Show &side panel")
+        sidebar_action.setCheckable(True)
+        sidebar_action.setChecked(self.menu_toggle.isChecked())
+        sidebar_action.setShortcut("Ctrl+M")
+        sidebar_action.toggled.connect(self.menu_toggle.setChecked)
+        self.menu_toggle.toggled.connect(sidebar_action.setChecked)
+
+        help_menu = menu_bar.addMenu("&Help")
+        help_menu.addAction("&About mRNNDesigner", self.show_about)
+
+    def load_configuration(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load mRNN configuration", "", "JSON files (*.json)")
+        if not path:
+            return
+        try:
+            self.backend.load_configuration_json(Path(path).read_text(encoding='utf-8'))
+        except Exception as error:
+            QMessageBox.warning(self, "Cannot load configuration", str(error))
+            return
+        self.connection_source = None
+        self.region_list.clear()
+        for name in self.regions:
+            self.add_region_row(name)
+        self.eigenvalue_view.checkboxes.clear()
+        self.refresh_weights()
+        self.statusBar().showMessage(f"Loaded configuration: {path}", 5000)
+
+    def save_configuration(self):
+        try:
+            contents = self.backend.configuration_json().encode('utf-8')
+        except ValueError as error:
+            QMessageBox.warning(self, "Cannot save configuration", str(error))
+            return
+        dialog = QFileDialog(self, "Save mRNN configuration")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilter("JSON files (*.json)")
+        dialog.setDefaultSuffix("json")
+        dialog.selectFile("network.json")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        path = dialog.selectedFiles()[0]
+        # Commit atomically so a failed write cannot truncate an existing design.
+        output = QSaveFile(path)
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            QMessageBox.warning(self, "Cannot save configuration", output.errorString())
+            return
+        if output.write(contents) != len(contents):
+            error = output.errorString()
+            output.cancelWriting()
+            QMessageBox.warning(self, "Cannot save configuration", error)
+            return
+        if not output.commit():
+            QMessageBox.warning(self, "Cannot save configuration", output.errorString())
+            return
+        self.statusBar().showMessage(f"Saved configuration: {path}", 5000)
+
+    def show_about(self):
+        QMessageBox.about(
+            self, "About mRNNDesigner",
+            "mRNNDesigner\nA graphical network designer for mRNNTorch.",
+        )
+
     def refresh_weights(self):
-        self.weight_matrix.refresh(*self.backend.weight_matrix())
+        matrix, blocks = self.backend.weight_matrix()
+        self.weight_matrix.refresh(matrix, blocks)
+        self.eigenvalue_view.refresh(matrix, blocks)
         self.refresh_connections()
 
     def show_connections(self, source_name):
@@ -147,13 +258,14 @@ class MainWindow(QMainWindow):
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(4, 4, 4, 4)
-        label = QPushButton(name)
+        label = RegionButton(name)
         label.setFlat(True)
         label.setStyleSheet('text-align: left;')
-        label.setAccessibleName(f'Edit region {name}')
-        label.clicked.connect(lambda checked=False: self.edit_region(name))
+        label.setAccessibleName(f'Region {name}: click for connections, double-click for settings')
+        label.clicked.connect(lambda checked=False: self.show_connections(name))
+        label.doubleClicked.connect(lambda: self.edit_region(name))
         label.setMinimumWidth(0)
-        label.setToolTip(name)
+        label.setToolTip(f'{name}: click to show connections; double-click to edit settings')
         layout.addWidget(label, stretch=1)
         button = QToolButton()
         button.setArrowType(Qt.ArrowType.RightArrow)
@@ -172,12 +284,26 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if dialog.delete_requested:
                 self.backend.delete_region(name)
-            elif self.connection_source == name:
-                self.connection_source = dialog.region_name
+            else:
+                self.eigenvalue_view.rename_region(name, dialog.region_name)
+                if self.connection_source == name:
+                    self.connection_source = dialog.region_name
             self.region_list.clear()
             for region_name in self.regions:
                 self.add_region_row(region_name)
             self.refresh_weights()
+
+    def edit_connection(self, item):
+        source = self.connection_source
+        destination = item.data(Qt.ItemDataRole.UserRole)
+        dialog = ConnectionDialog(
+            source, self.regions, self,
+            configuration=self.connection_configurations[(source, destination)],
+            on_save=lambda config: self.backend.edit_connection(source, destination, config))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_weights()
+            self.statusBar().showMessage(
+                f"Saved connection: {source} → {dialog.configuration['dst_region_name']}", 5000)
 
     def add_connection(self, source_name):
         dialog = ConnectionDialog(source_name, self.regions, self)

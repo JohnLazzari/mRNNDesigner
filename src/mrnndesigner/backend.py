@@ -1,8 +1,10 @@
 """mRNNTorch integration and matrix assembly, independent of the GUI."""
 
+import math
 import torch
 from copy import copy
 from dataclasses import replace
+from mrnntorch.mrnn.config_check import mRNNConfig
 from mrnntorch.mrnn.mrnn_base import mRNNBase
 from mrnntorch.region.input_region import InputRegion
 from mrnntorch.region.recurrent_region import RecurrentRegion
@@ -47,6 +49,83 @@ class NetworkBackend:
         self.regions = {}
         self.region_configurations = {}
         self.connection_configurations = {}
+
+    def load_configuration_json(self, contents):
+        """Validate and build a complete replacement before committing it."""
+        config = mRNNConfig.model_validate_json(contents, strict=True)
+        staged = NetworkBackend()
+        for recurrent, entries in ((True, config.recurrent_regions), (False, config.input_regions)):
+            for entry in entries:
+                parameters = entry.model_dump()
+                name = parameters.pop('name')
+                if not name.strip() or name in staged.regions:
+                    raise ValueError(f'Region names must be nonempty and unique: "{name}".')
+                if entry.sign not in ('pos', 'neg'):
+                    raise ValueError(f'Region "{name}": sign must be pos or neg.')
+                if recurrent and not all(math.isfinite(parameters[key]) for key in ('base_firing', 'init')):
+                    raise ValueError(f'Region "{name}": base firing and initial value must be finite.')
+                # Match the designer's CPU default when the file omits a device.
+                if 'device' not in entry.model_fields_set:
+                    parameters['device'] = 'cpu'
+                staged.regions[name] = create_region(recurrent, **parameters)
+                staged.region_configurations[name] = dict(
+                    name=name, type='Recurrent' if recurrent else 'Input', **parameters)
+        for recurrent, entries in ((True, config.recurrent_connections), (False, config.input_connections)):
+            for entry in entries:
+                source, destination = entry.src_region, entry.dst_region
+                if source not in staged.regions or destination not in staged.regions:
+                    raise ValueError(f'Connection {source} → {destination} references an unknown region.')
+                if isinstance(staged.regions[source], RecurrentRegion) != recurrent:
+                    raise ValueError(f'Connection {source} → {destination} is in the wrong connection list.')
+                units = staged.regions[destination].num_units
+                add_connection(staged.regions, source, destination, units, entry.sparsity)
+                staged.connection_configurations[source, destination] = dict(
+                    src_region_name=source, dst_region_name=destination,
+                    dst_region_units=units, sparsity=entry.sparsity)
+        for name in ('regions', 'region_configurations', 'connection_configurations'):
+            current = getattr(self, name)
+            current.clear()
+            current.update(getattr(staged, name))
+
+    def configuration_json(self):
+        """Serialize construction settings using mRNNTorch's configuration schema."""
+        data = dict(recurrent_regions=[], input_regions=[],
+                    recurrent_connections=[], input_connections=[])
+        for name, region in self.regions.items():
+            config = dict(self.region_configurations[name])
+            config.pop('type')
+            recurrent = isinstance(region, RecurrentRegion)
+            if recurrent:
+                for field in ('base_firing', 'init'):
+                    if isinstance(config.get(field), list):
+                        raise ValueError(
+                            f'Region "{name}": mRNNTorch JSON requires a single number '
+                            f'for {field}. Edit this field before saving.')
+            data['recurrent_regions' if recurrent else 'input_regions'].append(config)
+            for destination in region.connections:
+                connection = self.connection_configurations[(name, destination)]
+                data['recurrent_connections' if recurrent else 'input_connections'].append({
+                    'src_region': name,
+                    'dst_region': destination,
+                    'sparsity': connection['sparsity'],
+                })
+        return mRNNConfig.model_validate(data, strict=True).model_dump_json(indent=2) + '\n'
+
+    def edit_connection(self, source_name, old_destination, configuration):
+        """Build a replacement before changing the existing connection."""
+        old_key = (source_name, old_destination)
+        if configuration == self.connection_configurations[old_key]:
+            return
+        staged = dict(self.regions)
+        staged[source_name] = copy(self.regions[source_name])
+        staged[source_name].connections = dict(self.regions[source_name].connections)
+        del staged[source_name].connections[old_destination]
+        destination = configuration['dst_region_name']
+        add_connection(staged, source_name, destination,
+                       configuration['dst_region_units'], configuration['sparsity'])
+        self.regions[source_name].connections = staged[source_name].connections
+        del self.connection_configurations[old_key]
+        self.connection_configurations[source_name, destination] = configuration
 
     def delete_region(self, name):
         del self.regions[name]

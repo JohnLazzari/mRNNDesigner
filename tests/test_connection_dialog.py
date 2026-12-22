@@ -9,6 +9,7 @@ from mrnntorch.region.input_region import InputRegion
 from mrnntorch.region.recurrent_region import RecurrentRegion
 from mrnndesigner.app import MainWindow
 from mrnndesigner.connection_dialog import ConnectionDialog
+from mrnndesigner.backend import NetworkBackend
 
 
 class ConnectionTests(unittest.TestCase):
@@ -78,6 +79,74 @@ class ConnectionTests(unittest.TestCase):
         cancelled = self.dialog()
         cancelled.reject()
         self.assertFalse(self.regions['a'].connections)
+
+    def test_edit_prefill_cancel_save_and_failure(self):
+        backend = NetworkBackend()
+        backend.regions.update(self.regions)
+        added = self.dialog()
+        added.destination.setCurrentText('b')
+        added.sparsity.setText('0.5')
+        added.accept()
+        backend.connection_configurations['a', 'b'] = added.configuration
+        original = self.regions['a']['b']
+
+        def editor():
+            dialog = ConnectionDialog(
+                'a', self.regions, configuration=backend.connection_configurations['a', 'b'],
+                on_save=lambda config: backend.edit_connection('a', 'b', config))
+            self.addCleanup(dialog.close)
+            return dialog
+
+        cancelled = editor()
+        self.assertEqual(cancelled.destination.currentText(), 'b')
+        self.assertEqual(cancelled.sparsity.text(), '0.5')
+        cancelled.sparsity.setText('1')
+        cancelled.reject()
+        self.assertIs(self.regions['a']['b'], original)
+        unchanged = editor()
+        unchanged.accept()
+        self.assertEqual(unchanged.result(), QDialog.DialogCode.Accepted)
+        self.assertIs(self.regions['a']['b'], original)
+        failed = editor()
+        failed.sparsity.setText('1')
+        with patch('mrnndesigner.backend.add_connection', side_effect=RuntimeError('failed')):
+            failed.accept()
+        self.assertIn('failed', failed.error_label.text())
+        self.assertIs(self.regions['a']['b'], original)
+        self.assertEqual(backend.connection_configurations['a', 'b']['sparsity'], 0.5)
+        saved = editor()
+        saved.sparsity.setText('1')
+        saved.accept()
+        self.assertEqual(saved.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(self.regions['a']['b'].weight_mask.count_nonzero().item(), 0)
+        self.assertEqual(backend.connection_configurations['a', 'b']['sparsity'], 1)
+        moved = editor()
+        moved.destination.setCurrentText('a')
+        moved.accept()
+        self.assertNotIn('b', self.regions['a'].connections)
+        self.assertIn(('a', 'a'), backend.connection_configurations)
+
+    def test_click_existing_connection_opens_editor(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.regions.update(self.regions)
+        added = self.dialog()
+        added.accept()
+        window.connection_configurations['a', 'a'] = added.configuration
+        window.show_connections('a')
+        real_exec = ConnectionDialog.exec
+
+        def edit(dialog):
+            self.assertEqual(dialog.destination.currentText(), 'a')
+            self.assertEqual(dialog.sparsity.text(), '')
+            dialog.sparsity.setText('1')
+            QTimer.singleShot(0, dialog.accept)
+            return real_exec(dialog)
+
+        with patch.object(ConnectionDialog, 'exec', edit):
+            window.connection_list.itemClicked.emit(window.connection_list.item(0))
+        self.assertEqual(window.connection_configurations['a', 'a']['sparsity'], 1)
+        self.assertFalse(window.weight_matrix.image.get_array().any())
 
     def test_row_arrow_opens_sidebar_and_plus_opens_dialog(self):
         window = MainWindow()

@@ -3,7 +3,8 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
 from unittest.mock import patch
 import numpy as np
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 from mrnndesigner.app import MainWindow
 from mrnndesigner.backend import NetworkBackend, create_region, add_connection
@@ -84,6 +85,12 @@ class RegionEditTests(unittest.TestCase):
         window.add_region_row('b')
         window.show_connections('a')
         row = window.region_list.itemWidget(window.region_list.item(0))
+        window.show_connections('b')
+        with patch('mrnndesigner.app.RegionDialog') as constructor:
+            QTest.mouseClick(row.findChild(QPushButton), Qt.MouseButton.LeftButton)
+            constructor.assert_not_called()
+        self.assertEqual(window.connection_source, 'a')
+        self.assertFalse(window.connection_sidebar.isHidden())
         def save():
             dialog = QApplication.activeModalWidget()
             self.assertEqual(dialog.fields['base_firing'].text(), '[1.0, 2.0, 3.0]')
@@ -92,7 +99,7 @@ class RegionEditTests(unittest.TestCase):
             dialog.fields['name'].setText('renamed')
             dialog.accept()
         QTimer.singleShot(0, save)
-        row.findChild(QPushButton).click()
+        QTest.mouseDClick(row.findChild(QPushButton), Qt.MouseButton.LeftButton)
         self.assertIn('renamed', window.regions)
         self.assertEqual(window.connection_source, 'renamed')
         self.assertEqual(window.connection_list.item(0).text(), 'renamed → renamed')
